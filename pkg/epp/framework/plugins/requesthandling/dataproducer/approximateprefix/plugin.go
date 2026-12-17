@@ -1006,6 +1006,12 @@ func (p *dataProducer) makeserver(targetEndpoint endpointCapacity) server {
 
 // GetBlockSize returns the block size in tokens, potentially auto-tuned from endpoint metrics.
 //
+// With AutoTune, every candidate's metrics are considered so that an endpoint
+// with no scrape yet does not reset the block size for the others and the
+// result does not depend on candidate order. A reported prefix_match_unit on
+// any candidate wins over block_size, and the largest value of the chosen
+// kind is used.
+//
 // Values below minBlockSizeTokens are overridden with minBlockSizeTokens
 // regardless of where they originate (endpoint metric, autotune fallback, or
 // manual configuration). The routing-side indexer holds one LRU entry per
@@ -1015,11 +1021,14 @@ func (p *dataProducer) makeserver(targetEndpoint endpointCapacity) server {
 // warning is logged in newDataProducer when a configured value triggers the
 // override. See #1158.
 func (p *dataProducer) GetBlockSize(endpoints []fwksched.Endpoint) int {
-	var m *datalayer.Metrics
-	if len(endpoints) > 0 {
-		m = endpoints[0].GetMetrics()
+	var merged datalayer.Metrics
+	for _, endpoint := range endpoints {
+		if m := endpoint.GetMetrics(); m != nil {
+			merged.CachePrefixMatchUnit = max(merged.CachePrefixMatchUnit, m.CachePrefixMatchUnit)
+			merged.CacheBlockSize = max(merged.CacheBlockSize, m.CacheBlockSize)
+		}
 	}
-	return p.blockSizeFor(m)
+	return p.blockSizeFor(&merged)
 }
 
 // blockSizeFor is GetBlockSize for one endpoint's metrics, which may be nil.

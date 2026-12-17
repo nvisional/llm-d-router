@@ -1035,6 +1035,170 @@ func TestGetBlockSize_AutotuneFallbackClampsLowConfig(t *testing.T) {
 		"autotune fallback should clamp BlockSizeTokens to the floor when below minimum")
 }
 
+// TestGetBlockSize_SkipsUnscrapedAndIsOrderIndependent verifies that unscraped
+// endpoints do not force a fallback to the default block size, and that
+// candidate ordering does not change the resolved block size.
+func TestGetBlockSize_SkipsUnscrapedAndIsOrderIndependent(t *testing.T) {
+	ep := func(name string, m *fwkdl.Metrics) fwksched.Endpoint {
+		return fwksched.NewEndpoint(
+			&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Namespace: "default", Name: name}},
+			m,
+			fwkdl.NewAttributes(),
+		)
+	}
+
+	unscrapedZero := ep("unscraped-zero", fwkdl.NewMetrics())
+	unscrapedNil := ep("unscraped-nil", nil)
+	block256 := ep("block-256", &fwkdl.Metrics{CacheBlockSize: 256})
+	block128 := ep("block-128", &fwkdl.Metrics{CacheBlockSize: 128})
+	pmu512 := ep("pmu-512", &fwkdl.Metrics{CacheBlockSize: 256, CachePrefixMatchUnit: 512})
+	pmu128 := ep("pmu-128", &fwkdl.Metrics{CacheBlockSize: 4096, CachePrefixMatchUnit: 128})
+	partial4096 := ep("partial-4096", &fwkdl.Metrics{CacheBlockSize: 4096})
+
+	tests := []struct {
+		name      string
+		autoTune  bool
+		endpoints []fwksched.Endpoint
+		want      int
+	}{
+		{
+			name:      "unscraped first still uses scraped CacheBlockSize",
+			autoTune:  true,
+			endpoints: []fwksched.Endpoint{unscrapedZero, block256},
+			want:      256,
+		},
+		{
+			name:      "nil and empty metrics skipped before scraped endpoint",
+			autoTune:  true,
+			endpoints: []fwksched.Endpoint{unscrapedNil, unscrapedZero, pmu512},
+			want:      512,
+		},
+		{
+			name:      "order independent when scraped block sizes differ (small then large)",
+			autoTune:  true,
+			endpoints: []fwksched.Endpoint{block128, block256},
+			want:      256,
+		},
+		{
+			name:      "order independent when scraped block sizes differ (large then small)",
+			autoTune:  true,
+			endpoints: []fwksched.Endpoint{block256, block128},
+			want:      256,
+		},
+		{
+			name:      "prefix_match_unit preferred over block_size across endpoints regardless of order (partial first)",
+			autoTune:  true,
+			endpoints: []fwksched.Endpoint{partial4096, pmu128},
+			want:      128,
+		},
+		{
+			name:      "prefix_match_unit preferred over block_size across endpoints regardless of order (pmu first)",
+			autoTune:  true,
+			endpoints: []fwksched.Endpoint{pmu128, partial4096},
+			want:      128,
+		},
+		{
+			name:      "all unscraped falls back to configured BlockSizeTokens",
+			autoTune:  true,
+			endpoints: []fwksched.Endpoint{unscrapedZero, unscrapedNil},
+			want:      defaultBlockSizeTokens,
+		},
+		{
+			name:      "autoTune disabled ignores scraped endpoints",
+			autoTune:  false,
+			endpoints: []fwksched.Endpoint{unscrapedZero, block256},
+			want:      defaultBlockSizeTokens,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := defaultConfig
+			cfg.AutoTune = tc.autoTune
+			p, err := newDataProducer(context.Background(), ApproxPrefixCachePluginType, cfg, testHandle())
+			assert.NoError(t, err)
+			assert.Equal(t, tc.want, p.GetBlockSize(tc.endpoints))
+		})
+	}
+}
+
+// TestProduce_UnscrapedCandidateDoesNotResetBlockSize verifies that placing an
+// unscraped endpoint first in the candidate slice does not change the block
+// size or zero out prefix cache matches for warm endpoints.
+func TestProduce_UnscrapedCandidateDoesNotResetBlockSize(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		warmMetrics    *fwkdl.Metrics
+		wantBlockSize  int
+		wantMatchCount int
+	}{
+		{
+			name:           "CacheBlockSize 256",
+			warmMetrics:    &fwkdl.Metrics{CacheBlockSize: 256},
+			wantBlockSize:  256,
+			wantMatchCount: 8,
+		},
+		{
+			name:           "CachePrefixMatchUnit 512",
+			warmMetrics:    &fwkdl.Metrics{CacheBlockSize: 256, CachePrefixMatchUnit: 512},
+			wantBlockSize:  512,
+			wantMatchCount: 4,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			p, err := newDataProducer(ctx, ApproxPrefixCachePluginType, defaultConfig, testHandle())
+			assert.NoError(t, err)
+
+			warm := fwksched.NewEndpoint(
+				&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Namespace: "default", Name: "warm"}},
+				tc.warmMetrics,
+				fwkdl.NewAttributes(),
+			)
+			unscraped := fwksched.NewEndpoint(
+				&fwkdl.EndpointMetadata{ID: k8stypes.NamespacedName{Namespace: "default", Name: "unscraped"}},
+				fwkdl.NewMetrics(),
+				fwkdl.NewAttributes(),
+			)
+
+			tokens := make([]uint32, 2048)
+			for i := range tokens {
+				tokens[i] = uint32(i)
+			}
+			newReq := func() *fwksched.InferenceRequest {
+				return &fwksched.InferenceRequest{
+					RequestID:   uuid.NewString(),
+					TargetModel: "model",
+					Body:        tokenizedBody(tokens),
+				}
+			}
+
+			first := newReq()
+			assert.NoError(t, p.Produce(ctx, first, []fwksched.Endpoint{warm}))
+			_ = p.PreRequest(ctx, first, &fwksched.SchedulingResult{
+				PrimaryProfileName: "default",
+				ProfileResults: map[string]*fwksched.ProfileRunResult{
+					"default": {TargetEndpoints: []fwksched.Endpoint{warm}},
+				},
+			})
+			p.wg.Wait()
+
+			for _, order := range [][]fwksched.Endpoint{
+				{warm, unscraped},
+				{unscraped, warm},
+			} {
+				assert.NoError(t, p.Produce(ctx, newReq(), order))
+				raw, ok := warm.Get(attrprefix.PrefixCacheMatchInfoDataKey)
+				assert.True(t, ok, "warm endpoint should have prefix match info")
+				info := raw.(*attrprefix.PrefixCacheMatchInfo)
+				assert.Equal(t, tc.wantBlockSize, info.BlockSizeTokens())
+				assert.Equal(t, tc.wantMatchCount, info.MatchBlocks())
+				assert.Equal(t, tc.wantMatchCount, info.TotalBlocks())
+			}
+		})
+	}
+}
+
 // TestNewDataProducer_AcceptsLowManualBlockSize verifies that a low
 // BlockSizeTokens with AutoTune off does not cause initialization to fail —
 // GetBlockSize clamps the effective value to minBlockSizeTokens at request
