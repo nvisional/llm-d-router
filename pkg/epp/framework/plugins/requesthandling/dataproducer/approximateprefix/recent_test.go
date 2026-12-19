@@ -212,7 +212,8 @@ func TestRecentWindowNeverModifiesStoredPrompts(t *testing.T) {
 	for i := range entries {
 		entries[i] = w.record("ep", []blockHash{blockHash(10 * i), blockHash(10*i + 1)})
 	}
-	held := slices.Clone(w.pending["ep"].prompts[w.pending["ep"].start:])
+	ep := w.load("ep")
+	held := slices.Clone(ep.prompts[ep.start:])
 	want := copyPromptHashes(held)
 
 	w.replace("ep", entries[2], []blockHash{70, 71, 72})
@@ -267,7 +268,7 @@ func TestRecentWindowKeySetConcurrentWithWrites(t *testing.T) {
 
 // BenchmarkRecentWindowRecordDuringKeySet measures record on one endpoint while
 // another goroutine keeps building the key set of a full default window on a
-// different endpoint. The endpoints share the window mutex.
+// different endpoint.
 func BenchmarkRecentWindowRecordDuringKeySet(b *testing.B) {
 	w := newRecentWindow(defaultLRUCapacityPerServer)
 	const prompts = 4
@@ -338,4 +339,106 @@ func TestRecentWindowKeySetMatchesPromptKey(t *testing.T) {
 
 	w.forget("ep")
 	require.Nil(t, keySetOf(w, "ep"))
+}
+
+func TestRecentWindowMultiEndpointConcurrency(t *testing.T) {
+	const (
+		endpoints = 8
+		iters     = 200
+	)
+	w := newRecentWindow(64)
+	var wg sync.WaitGroup
+	for epIdx := range endpoints {
+		id := "ep-" + strconv.Itoa(epIdx)
+		wg.Go(func() {
+			var scratch []byte
+			for i := range iters {
+				h := []blockHash{blockHash(epIdx*1000 + i), blockHash(i)}
+				entry := w.record(id, h)
+				if i%4 == 0 {
+					w.replace(id, entry, []blockHash{blockHash(epIdx*1000 + i), blockHash(i), 999})
+				}
+				if i%6 == 0 {
+					_ = w.snapshot(id)
+				}
+				if i%8 == 0 {
+					_, scratch = w.keySet(id, scratch)
+				}
+				if i%10 == 0 {
+					w.removePrompt(id, h)
+				}
+				if i%50 == 0 {
+					w.forget(id)
+				}
+			}
+			// Final write after the last forget must be visible to snapshot and keySet.
+			final := []blockHash{blockHash(epIdx*1000 + iters), 42}
+			w.record(id, final)
+		})
+	}
+	wg.Wait()
+
+	for epIdx := range endpoints {
+		id := "ep-" + strconv.Itoa(epIdx)
+		final := []blockHash{blockHash(epIdx*1000 + iters), 42}
+		snap := w.snapshot(id)
+		require.NotEmpty(t, snap)
+		require.Equal(t, final, snap[len(snap)-1])
+		keys := keySetOf(w, id)
+		require.Contains(t, keys, promptKey(final))
+	}
+}
+
+func TestRecentWindowRecordConcurrentWithForget(t *testing.T) {
+	w := newRecentWindow(32)
+	const workers = 4
+	const iters = 300
+	var wg sync.WaitGroup
+	for worker := range workers {
+		wg.Go(func() {
+			for i := range iters {
+				w.record("ep", []blockHash{blockHash(worker*1000 + i)})
+			}
+		})
+	}
+	wg.Go(func() {
+		for range iters {
+			w.forget("ep")
+		}
+	})
+	wg.Wait()
+
+	// After all concurrent forgets finish, a subsequent record must land in a live window.
+	sentinel := []blockHash{99999}
+	w.record("ep", sentinel)
+	snap := w.snapshot("ep")
+	require.NotEmpty(t, snap)
+	require.Equal(t, sentinel, snap[len(snap)-1])
+}
+
+// BenchmarkRecentWindowParallelEndpoints measures concurrent record throughput
+// across distinct endpoints to expose cross-endpoint lock contention.
+func BenchmarkRecentWindowParallelEndpoints(b *testing.B) {
+	const numEndpoints = 16
+	w := newRecentWindow(defaultLRUCapacityPerServer)
+	ids := make([]string, numEndpoints)
+	for i := range numEndpoints {
+		ids[i] = "ep-" + strconv.Itoa(i)
+		w.record(ids[i], []blockHash{blockHash(i + 1)})
+	}
+	hashes := []blockHash{1, 2, 3, 4}
+
+	var workerSeq sync.Mutex
+	nextWorker := 0
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		workerSeq.Lock()
+		idx := nextWorker % numEndpoints
+		nextWorker++
+		workerSeq.Unlock()
+		id := ids[idx]
+		for pb.Next() {
+			w.record(id, hashes)
+		}
+	})
 }

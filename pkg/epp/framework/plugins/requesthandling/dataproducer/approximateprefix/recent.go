@@ -26,19 +26,22 @@ import (
 // Each inner slice is one prompt's hashes starting at block 0. Cap is on total
 // hashes across prompts so cross-replica publish payloads stay small.
 //
-// A stored prompt is never modified. record and replace store a fresh copy,
-// and eviction, compaction, and removal change only the outer slice. keySet
-// relies on this to read prompts after releasing mu.
+// Locking is sharded per endpoint: pending (sync.Map) maps endpointID to an
+// *endpointWindow whose own mutex guards its prompt buffer. A stored prompt is
+// never modified; record and replace store a fresh copy, and eviction,
+// compaction, and removal change only the outer slice. snapshot and keySet rely
+// on this to copy or encode prompts after releasing the endpoint mutex.
 type recentWindow struct {
-	mu      sync.Mutex
-	pending map[string]*endpointWindow
+	pending sync.Map // map[string]*endpointWindow
 	max     int
 }
 
 type endpointWindow struct {
-	prompts [][]blockHash
-	start   int
-	total   int
+	mu        sync.Mutex
+	forgotten bool
+	prompts   [][]blockHash
+	start     int
+	total     int
 }
 
 func newRecentWindow(max int) *recentWindow {
@@ -46,9 +49,16 @@ func newRecentWindow(max int) *recentWindow {
 		max = defaultLRUCapacityPerServer
 	}
 	return &recentWindow{
-		pending: make(map[string]*endpointWindow),
-		max:     max,
+		max: max,
 	}
+}
+
+func (w *recentWindow) load(endpointID string) *endpointWindow {
+	v, ok := w.pending.Load(endpointID)
+	if !ok {
+		return nil
+	}
+	return v.(*endpointWindow)
 }
 
 // record appends one prompt's hashes for endpointID and trims oldest prompts
@@ -59,26 +69,33 @@ func (w *recentWindow) record(endpointID string, hashes []blockHash) []blockHash
 	if len(hashes) == 0 {
 		return nil
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
 	cp := w.headCopy(hashes)
-	buf := w.pending[endpointID]
-	if buf == nil {
-		buf = &endpointWindow{}
-		w.pending[endpointID] = buf
+	for {
+		v, ok := w.pending.Load(endpointID)
+		if !ok {
+			v, _ = w.pending.LoadOrStore(endpointID, &endpointWindow{})
+		}
+		buf := v.(*endpointWindow)
+		buf.mu.Lock()
+		// Retry if a concurrent forget detached this window before we locked it,
+		// so the write never lands in an orphaned buffer.
+		if buf.forgotten {
+			buf.mu.Unlock()
+			continue
+		}
+		buf.evict(w.max - len(cp))
+		// Compact only after enough evictions to amortize copying the retained records.
+		if buf.start > 0 && buf.start >= len(buf.prompts)-buf.start {
+			n := copy(buf.prompts, buf.prompts[buf.start:])
+			clear(buf.prompts[n:])
+			buf.prompts = buf.prompts[:n]
+			buf.start = 0
+		}
+		buf.prompts = append(buf.prompts, cp)
+		buf.total += len(cp)
+		buf.mu.Unlock()
+		return cp
 	}
-	buf.evict(w.max - len(cp))
-	// Compact only after enough evictions to amortize copying the retained records.
-	if buf.start > 0 && buf.start >= len(buf.prompts)-buf.start {
-		n := copy(buf.prompts, buf.prompts[buf.start:])
-		clear(buf.prompts[n:])
-		buf.prompts = buf.prompts[:n]
-		buf.start = 0
-	}
-	buf.prompts = append(buf.prompts, cp)
-	buf.total += len(cp)
-	return cp
 }
 
 // replace swaps the entry that record returned as entry for hashes, keeping its
@@ -89,11 +106,13 @@ func (w *recentWindow) replace(endpointID string, entry, hashes []blockHash) {
 	if len(entry) == 0 || len(hashes) == 0 {
 		return
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	buf := w.pending[endpointID]
+	buf := w.load(endpointID)
 	if buf == nil {
+		return
+	}
+	buf.mu.Lock()
+	defer buf.mu.Unlock()
+	if buf.forgotten {
 		return
 	}
 	for i := buf.start; i < len(buf.prompts); i++ {
@@ -129,26 +148,34 @@ func (w *recentWindow) headCopy(hashes []blockHash) []blockHash {
 // The syncer replaces each replica field on every Set, so draining would wipe
 // peer-visible hashes on the next idle publish tick.
 func (w *recentWindow) snapshot(endpointID string) [][]blockHash {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	buf := w.pending[endpointID]
+	buf := w.load(endpointID)
 	if buf == nil {
 		return nil
 	}
-	return copyPromptHashes(buf.prompts[buf.start:])
+	buf.mu.Lock()
+	var prompts [][]blockHash
+	if !buf.forgotten {
+		prompts = slices.Clone(buf.prompts[buf.start:])
+	}
+	buf.mu.Unlock()
+	return copyPromptHashes(prompts)
 }
 
 // keySet returns the promptKey of each prompt buffered for endpointID, encoding
 // through scratch and returning the grown buffer for reuse. The caller owns the
 // map. It is nil when the endpoint has no prompts. Only the outer slice is
-// copied under mu, so encoding does not block other endpoints.
+// copied under the endpoint mutex, so encoding does not block writes.
 func (w *recentWindow) keySet(endpointID string, scratch []byte) (map[string]struct{}, []byte) {
-	w.mu.Lock()
+	buf := w.load(endpointID)
+	if buf == nil {
+		return nil, scratch
+	}
+	buf.mu.Lock()
 	var prompts [][]blockHash
-	if buf := w.pending[endpointID]; buf != nil {
+	if !buf.forgotten {
 		prompts = slices.Clone(buf.prompts[buf.start:])
 	}
-	w.mu.Unlock()
+	buf.mu.Unlock()
 	if len(prompts) == 0 {
 		return nil, scratch
 	}
@@ -167,9 +194,14 @@ func (w *recentWindow) keySet(endpointID string, scratch []byte) (map[string]str
 
 // forget drops the buffer for endpointID when the endpoint leaves the pool.
 func (w *recentWindow) forget(endpointID string) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	delete(w.pending, endpointID)
+	v, loaded := w.pending.LoadAndDelete(endpointID)
+	if !loaded {
+		return
+	}
+	buf := v.(*endpointWindow)
+	buf.mu.Lock()
+	buf.forgotten = true
+	buf.mu.Unlock()
 }
 
 // removePrompt drops one prompt's hashes from endpointID's buffer so a request
@@ -185,10 +217,13 @@ func (w *recentWindow) removePrompt(endpointID string, hashes []blockHash) {
 		prompt = prompt[:w.max]
 	}
 	key := promptKey(prompt)
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	buf := w.pending[endpointID]
+	buf := w.load(endpointID)
 	if buf == nil {
+		return
+	}
+	buf.mu.Lock()
+	defer buf.mu.Unlock()
+	if buf.forgotten {
 		return
 	}
 	out := make([][]blockHash, 0, len(buf.prompts)-buf.start)
